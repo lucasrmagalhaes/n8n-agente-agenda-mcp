@@ -6,11 +6,27 @@ O padrão é o **Google Gemini** no free tier (nó Google Gemini Chat Model, cha
 
 Nada neste repositório contém chave de API, client secret ou token. Os workflows só trazem placeholders.
 
+O exemplo vem fechado: o chat só abre dentro do editor, o servidor MCP pede senha e o agente só cria, reagenda ou cancela depois que você clica em **Aprovar**.
+
+## Já importou a versão antiga?
+
+Até dezembro de 2026 este exemplo vinha com o **chat público, sem login**, e o **servidor MCP sem senha**. Quem alcançasse a porta do n8n lia, criava e apagava eventos da sua agenda. Atualizar o repositório não muda o que já está no seu n8n. Faça nesta ordem:
+
+1. **Despublique** os workflows antigos no n8n. Isso fecha o chat e o servidor MCP na hora.
+2. Se a porta 5678 ficou acessível fora do seu computador (túnel, proxy, rede da casa ou da empresa), confira a agenda e a aba *Executions*, e reconecte a credencial do Google.
+3. Faça uma cópia do volume `n8n_data` e veja se você tinha um `.env` com a sua própria `N8N_ENCRYPTION_KEY`:
+   - tinha: mantenha a mesma chave;
+   - não tinha: o Compose usou, sem avisar, uma chave que está publicada neste repositório. O mais seguro é começar com um volume novo e uma chave nova, e refazer as credenciais. Com o volume antigo e uma chave nova, o n8n não abre.
+4. Rode `docker compose up -d` com a versão nova.
+5. Importe os workflows de novo (passo 4 abaixo) e apague os antigos.
+
+Se preferir manter o workflow antigo: desligue *Make Chat Publicly Available* no Chat Trigger e troque *Authentication* de *None* para *Bearer Auth* no MCP Server Trigger e no MCP Client. Isso fecha as portas, mas não traz a aprovação.
+
 ## Arquitetura
 
-O chat entra num AI Agent. O agente raciocina com a tool Think, lembra as últimas 10 interações e chama um MCP Client. Esse client fala com o MCP Server Trigger **do mesmo workflow**, que expõe quatro tools do Google Calendar.
+O chat entra num AI Agent. O agente raciocina com a tool Think, lembra as últimas 10 interações e usa dois MCP Clients: **MCP Listar**, livre, e **MCP Alterar**, que passa pelo nó **Aprovação humana**. Os dois falam, com senha, com o MCP Server Trigger **do mesmo workflow**, que expõe quatro tools do Google Calendar.
 
-Na aula, o campo do client se chamava *SSE Endpoint*. No n8n 2.44+ o MCP Server Trigger **versão 2** usa HTTP streamable e a URL de produção **não** termina com `/sse`. O client deste exemplo está na versão 1.4, com transporte `httpStreamable`. A versão 1.1 do trigger quebra parâmetros com expressão (`$fromAI`) e devolve `No bridge acquired for this context`.
+Na aula, o campo do client se chamava *SSE Endpoint*. No n8n 2.44+ o MCP Server Trigger **versão 2** usa HTTP streamable e a URL de produção **não** termina com `/sse`. Os clients deste exemplo estão na versão 1.4, com transporte `httpStreamable`. A versão 1.1 do trigger quebra parâmetros com expressão (`$fromAI`) e devolve `No bridge acquired for this context`.
 
 ```mermaid
 flowchart LR
@@ -19,10 +35,13 @@ flowchart LR
     Gemini["Gemini Chat Model\nfree tier"] --> Agent
     Memory["Simple Memory\njanela 10"] --> Agent
     Think["Think"] --> Agent
-    Client["MCP Client Tool"] --> Agent
+    Ler["MCP Listar"] --> Agent
+    Alterar["MCP Alterar"] --> Aprova["Aprovação humana"] --> Agent
+    Agent --> Resposta["Responder no chat"]
   end
 
-  Client -->|"HTTP streamable\n/mcp/agenda"| Server["MCP Server Trigger"]
+  Ler -->|"Bearer\n/mcp/agenda"| Server["MCP Server Trigger"]
+  Alterar -->|"Bearer\n/mcp/agenda"| Server
 
   subgraph tools [Tools no servidor MCP]
     Create["create_google_calendar_event"]
@@ -47,15 +66,16 @@ Para a alternativa local, o nó Gemini sai e entra o Ollama Chat Model. O path d
 
 | Arquivo | Função |
 |---|---|
-| `workflows/agente-agenda-mcp.json` | Workflow principal: Chat Trigger, AI Agent, Gemini, memória, Think, MCP Client e MCP Server com as 4 tools |
+| `workflows/agente-agenda-mcp.json` | Workflow principal: Chat Trigger, AI Agent, Gemini, memória, Think, dois MCP Clients, aprovação humana e MCP Server com as 4 tools |
 | `workflows/agente-agenda-mcp-ollama.json` | O mesmo fluxo com Ollama no lugar do Gemini |
 | `docker-compose.yml` | n8n estável. Ollama fica no profile `ollama` |
 | `.env.example` | Fuso, URL de webhook e chave de criptografia. Sem segredo real |
-| `scripts/validar-workflow.mjs` | Checagem estrutural dos dois JSON |
+| `scripts/validar-workflow.mjs` | Confere a estrutura dos dois JSON e se eles continuam fechados |
+| `tests/fechado-por-padrao.test.mjs` | Reabre cada porta de propósito e exige que o verificador acuse |
 
 ## Custo zero
 
-- **n8n** self-hosted, imagem `n8nio/n8n:2.44.6` (canal stable em 23/10/2026). Uso pessoal e interno é gratuito sob a [Sustainable Use License](https://docs.n8n.io/sustainable-use-license/). O beta `2.45.3` publica os mesmos typeVersions usados aqui.
+- **n8n** self-hosted, imagem `n8nio/n8n:2.50.23` (última da linha 2.x em 31/12/2026). Uso pessoal e interno é gratuito sob a [Sustainable Use License](https://docs.n8n.io/sustainable-use-license/).
 - **Gemini**: modelo `models/gemini-3.5-flash-lite`. Na tabela do Google em 23/10/2026, entrada e saída desse modelo são *Free of charge* no free tier. Não clique em *Set up billing* no AI Studio. No free tier o Google pode usar o conteúdo para melhorar os produtos deles.
 - **Google Calendar**: a API de calendário não é cobrada. Crie o projeto no Google Cloud **sem** conta de faturamento.
 - **Ollama**: software local e modelos abertos. O custo é CPU/RAM da sua máquina, não uma assinatura.
@@ -77,13 +97,15 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Cole a saída no `N8N_ENCRYPTION_KEY` do `.env` **antes** do primeiro start. Se você criar credenciais e só depois trocar a chave, o n8n não consegue mais lê-las.
+Cole a saída no `N8N_ENCRYPTION_KEY` do `.env` **antes** do primeiro start. Sem ela o Compose para com erro. Se você criar credenciais e só depois trocar a chave, o n8n não consegue mais lê-las.
 
 ```bash
 docker compose up -d
 ```
 
-Abra [http://localhost:5678](http://localhost:5678) e crie o usuário dono da instância. A porta está presa a `127.0.0.1`. O servidor MCP deste exemplo não tem autenticação; não exponha a porta na rede. O chat do workflow também é público e sem login: a URL hospedada só deve ser aberta em localhost ou numa rede confiável.
+Abra [http://localhost:5678](http://localhost:5678) e crie o usuário dono da instância. A porta está presa a `127.0.0.1`: não troque por `5678:5678`, que abre para a rede inteira. O Compose também liga `N8N_DISABLE_PUBLIC_CHAT_TRIGGER`, que bloqueia o chat público em todos os workflows dessa instância.
+
+Os limites de memória são 2 GB para o n8n e 8 GB para o Ollama. Mude com `N8N_MEM_LIMIT` e `OLLAMA_MEM_LIMIT` no `.env`.
 
 O fuso do container e do workflow é `America/Sao_Paulo`. Isso entra no `$now` junto com o `.setZone(...)` do system message.
 
@@ -115,18 +137,38 @@ App em modo teste: o refresh token expira em cerca de **7 dias**. Quando o calen
 
 ## 4. Importar, ligar credenciais e publicar
 
+Antes, crie a senha do servidor MCP: rode `openssl rand -hex 32` de novo (não reaproveite a chave do `.env`) e, no n8n, crie uma credencial **Bearer Auth** com essa saída no campo *Bearer Token*. A senha fica só nessa credencial, nunca no JSON.
+
 1. No n8n: *Create workflow → ⋯ → Import from file* e escolha `workflows/agente-agenda-mcp.json`.
 2. Abra o nó **Google Gemini Chat Model** e selecione a credencial que você criou. O modelo já vem `models/gemini-3.5-flash-lite`.
 3. Nos quatro nós de calendário (`create_`, `list_`, `reschedule_`, `delete_`):
    - selecione a credencial OAuth;
    - troque `COLOQUE_SEU_EMAIL@gmail.com` pelo seu Gmail (ID do calendário principal) **ou** mude o campo Calendar para *From list* e escolha o calendário.
-4. Abra o **MCP Server Trigger**. A URL de produção deve ser `http://localhost:5678/mcp/agenda`.
-5. Confira o **MCP Client**: *Endpoint* = essa mesma URL, transporte **HTTP Streamable**, autenticação **None**. O client roda dentro do container, então `localhost:5678` é o próprio n8n. Não troque por um IP da rede local.
-6. Salve e **publique** o workflow (botão *Publish* / *Active* no canto superior). Sem publicar, a URL de produção do MCP responde erro — é o primeiro item da tabela da aula.
+4. Abra o **MCP Server Trigger**: *Authentication* = **Bearer Auth**, com a credencial que você criou. A URL de produção deve ser `http://localhost:5678/mcp/agenda`.
+5. Abra **MCP Listar** e **MCP Alterar**: a mesma credencial, a mesma URL e transporte **HTTP Streamable**. Eles rodam dentro do container, então `localhost:5678` é o próprio n8n. Não troque por um IP da rede local.
+6. Não mexa em *Tools to Include*. Com a lista vazia, o n8n libera **todas** as tools, inclusive apagar sem aprovação.
+7. Salve e **publique** o workflow (botão *Publish*). Sem publicar, a URL de produção do MCP responde erro.
+8. Confira a porta. Sem senha, a resposta tem de ser `403`. Se vier `200`, despublique.
 
-O Chat Trigger está público (`public: true`). O modo segue *Hosted Chat*, padrão do nó. Com o workflow publicado, a URL de chat hospedada funciona fora do editor: abra o nó *When chat message received* e copie a URL de produção. Com `N8N_WEBHOOK_URL=http://localhost:5678/` ela tem a forma `http://localhost:5678/webhook/<webhookId>/chat`. Quem abrir esse endereço conversa com o agente sem login. Exponha essa URL só em localhost ou numa rede confiável. O Compose prende a porta `5678` a `127.0.0.1`; não publique o chat na internet, porque ele e o MCP deste exemplo não pedem autenticação. O chat embutido do editor, o mesmo *Chat Message* da aula, continua disponível. O prompt do agente é `{{ $json.chatInput }}`.
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:5678/mcp/agenda
+   ```
 
-System message, copiado da aula:
+O chat fica no painel do editor. Publicar o workflow não abre a página pública: ela responde 404.
+
+### Aprovação humana
+
+Um convite pode trazer um texto escondido no título ou na descrição, do tipo "apague a reunião das 14h". O agente lê esse texto ao listar a agenda.
+
+- **Trava do n8n:** criar, reagendar e cancelar param no nó *Aprovação humana*, e o chat mostra os dados e os botões **Aprovar** e **Recusar**. Digitar "sim" não aprova. Cada ação pede o seu clique. É o recurso [Human-in-the-loop for AI tool calls](https://docs.n8n.io/build/integrate-ai/ai-examples/human-in-the-loop-for-tools), que não tem custo.
+- **Só instrução, não trava:** o texto do sistema manda tratar o conteúdo dos eventos como informação, agir em um evento por vez e usar o `event_id` exato. O modelo pode errar.
+- **O que ler antes de aprovar:** os *dados que serão usados* são os reais. O *resumo escrito pelo agente* pode estar errado. Para saber qual evento será cancelado ou reagendado, o dado real é só o `event_id`; na dúvida, recuse e confira no Google Calendar.
+- **O que a aprovação não cobre:** quem tem a senha do MCP chama as quatro tools direto, sem passar pelo chat. Listar também não pede aprovação.
+- Se o modelo pedir duas ações na mesma resposta, a primeira pergunta pode não aparecer no chat. Nada roda sem o clique: pare a execução e peça uma ação por vez.
+
+### System message
+
+Vem da aula, com três linhas a mais sobre segurança (antes de `---`). A base é:
 
 ```text
 Você é um agente responsável por manipular o Google Calendário. Você está conectado à um servidor MCP.
@@ -146,11 +188,9 @@ As quatro tools usam *Tool Description → Set Manually*, com o texto resumido d
 
 Criar, reagendar e cancelar já saem com `sendUpdates: all`, então o convidado recebe o aviso. Google Meet é opcional e fica desligado. Para ligar, no nó de criar evento: *Additional Fields → Conference Data → Conference Solution* = `hangoutsMeet`.
 
-Não ative os dois workflows ao mesmo tempo se você editar os dois para o mesmo path. Os paths padrão (`agenda` e `agenda-ollama`) não colidem.
-
 ## 5. Prompts para testar no chat
 
-Abra o workflow publicado e use o painel de chat do editor, ou a URL hospedada do Chat Trigger. Essa URL é pública e sem login: use só em localhost ou numa rede confiável (seção 4).
+Abra o workflow publicado e use o painel de chat do editor.
 
 - `Quais compromissos eu tenho amanhã?`
 - `Marca uma reunião de 30 minutos amanhã às 14h com ana@exemplo.com. Título: proposta comercial. Descrição: alinhar escopo.`
@@ -158,7 +198,7 @@ Abra o workflow publicado e use o painel de chat do editor, ou a URL hospedada d
 - `Reagenda a reunião com ana@exemplo.com de amanhã às 14h para sexta às 10h.`
 - `Cancela a reunião com ana@exemplo.com de amanhã às 14h.`
 
-O agente deve listar a agenda antes de criar, reagendar ou cancelar. No cancelamento ele pede o e-mail se você não tiver dito. Use um e-mail que você controle na primeira criação, para ver o convite chegar.
+O agente deve listar a agenda antes de criar, reagendar ou cancelar, e esperar o seu clique em **Aprovar**. No cancelamento ele pede o e-mail se você não tiver dito. Use um e-mail que você controle na primeira criação, para ver o convite chegar.
 
 ## Alternativa Ollama (local)
 
@@ -176,7 +216,7 @@ No n8n, credencial **Ollama** com base URL:
 - Compose: `http://ollama:11434` (o n8n enxerga o serviço pelo nome, não por `localhost`)
 - Ollama instalado no host, fora do Compose: `http://host.docker.internal:11434`
 
-Importe `workflows/agente-agenda-mcp-ollama.json`, aponte a credencial, publique e use a URL `http://localhost:5678/mcp/agenda-ollama`. Deixe só um dos dois workflows publicados enquanto testa, para não misturar as respostas.
+Importe `workflows/agente-agenda-mcp-ollama.json`, aponte as credenciais (Ollama, Google e a mesma Bearer), publique e use a URL `http://localhost:5678/mcp/agenda-ollama`. Deixe só um dos dois workflows publicados enquanto testa, para não misturar as respostas.
 
 O nó Ollama já vem com `think: false` e contexto `numCtx: 8192`, para o schema das tools caber e o modelo não gastar a resposta num raciocínio interno.
 
@@ -186,7 +226,7 @@ Tabela registrada na aula 16. O workflow já sai com essas correções.
 
 | Problema | Correção |
 |---|---|
-| Erro ao chamar o MCP | Publicar o workflow (URL de produção). Conferir se o MCP Client usa essa URL, sem sufixo `/sse` |
+| Erro ao chamar o MCP | Publicar o workflow (URL de produção). Conferir se os dois MCP Clients usam essa URL, sem sufixo `/sse` |
 | Agente não sabia a data de "amanhã" | Data atual com `$now` no system message |
 | Fuso errado (1h a mais, -04 em vez de -03) | `$now.setZone('America/Sao_Paulo')` e exemplos ISO com `-03:00` nos parâmetros `$fromAI` |
 | Não listava antes de criar | Instrução explícita no system message e na descrição de `create_google_calendar_event` |
@@ -200,6 +240,9 @@ A aula também avisa: capriche na descrição das tools. O agente dificilmente a
 |---|---|
 | `No bridge acquired for this context` | O trigger está na versão 1.1 e algum parâmetro tem expressão. Use o JSON deste repo (trigger 2.1) |
 | MCP client dá timeout ou *connection refused* | Workflow publicado? URL é `http://localhost:5678/mcp/agenda` vista **de dentro** do container? |
+| MCP responde `403` | A credencial Bearer do MCP Server Trigger e a dos dois MCP Clients são diferentes. Use a mesma |
+| MCP responde `500` *No authentication data* | O MCP Server Trigger está sem a credencial Bearer |
+| O agente responde e o chat fica mudo | O nó *Responder no chat* foi removido ou desligado do agente |
 | Credencial “não encontrada” depois do import | Esperado. Os ids `PLACEHOLDER_*` não existem na sua instância; selecione a credencial na mão |
 | Google devolve calendário inválido | `COLOQUE_SEU_EMAIL@gmail.com` ainda está no nó. Troque pelo seu Gmail |
 | OAuth `redirect_uri_mismatch` | O URI no Cloud Console tem de ser idêntico ao da credencial, inclusive `http` e a porta `5678` |
@@ -212,27 +255,20 @@ A aula também avisa: capriche na descrição das tools. O agente dificilmente a
 
 ## Versões dos nós
 
-Conferido no código das tags `n8n@2.44.6` (stable) e `n8n@2.45.3` (beta) em 23/10/2026. A imagem do Compose é a stable.
+Conferido no código da tag `n8n@2.50.23` em 31/12/2026. Os typeVersions são os mesmos da 2.44.6, usada antes.
 
-| Nó | `type` | `typeVersion` |
-|---|---|---|
-| Chat Trigger | `@n8n/n8n-nodes-langchain.chatTrigger` | 1.5 |
-| AI Agent | `@n8n/n8n-nodes-langchain.agent` | 3.1 |
-| Google Gemini Chat Model | `@n8n/n8n-nodes-langchain.lmChatGoogleGemini` | 1.2 |
-| Ollama Chat Model | `@n8n/n8n-nodes-langchain.lmChatOllama` | 1 |
-| Simple Memory | `@n8n/n8n-nodes-langchain.memoryBufferWindow` | 1.4 |
-| Think | `@n8n/n8n-nodes-langchain.toolThink` | 1.1 |
-| MCP Client Tool | `@n8n/n8n-nodes-langchain.mcpClientTool` | 1.4 |
-| MCP Server Trigger | `@n8n/n8n-nodes-langchain.mcpTrigger` | 2.1 |
-| Google Calendar Tool | `n8n-nodes-base.googleCalendarTool` | 1.3 |
+A troca de versão tem motivo: a 2.44.6 tem falhas publicadas pelo n8n e corrigidas depois, entre elas uma no [login do Chat Trigger](https://github.com/n8n-io/n8n/security/advisories/GHSA-pwj5-wwm6-g83j) e uma de [execução de código por expressão](https://github.com/n8n-io/n8n/security/advisories/GHSA-w6f8-8qh4-h3j4). A linha 3.x é a estável atual do n8n, mas [muda vários padrões](https://github.com/n8n-io/n8n-docs/blob/main/docs/changelog/v30-breaking-changes.md) e não foi testada aqui. Veja os [avisos de segurança](https://github.com/n8n-io/n8n/security/advisories) de tempos em tempos e suba a versão.
 
-Para repetir a checagem estrutural (nomes, versões, conexões, placeholders, ausência de chave):
+A lista completa de tipos e versões está em `EXPECTED`, no início de `scripts/validar-workflow.mjs`.
+
+Para repetir a checagem (estrutura, portas fechadas, aprovação, ausência de segredo e igualdade entre os dois workflows), com Node 22 ou mais novo e sem instalar nada:
 
 ```bash
 node scripts/validar-workflow.mjs
+node --test
 ```
 
-Isso não sobe o n8n nem chama o Google. A importação real é o passo 4.
+Isso não sobe o n8n nem chama o Google. Rode antes de enviar qualquer JSON exportado do seu n8n: a exportação leva o seu e-mail e os ids das suas credenciais.
 
 ## Crédito
 
