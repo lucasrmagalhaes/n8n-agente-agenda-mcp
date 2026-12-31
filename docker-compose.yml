@@ -1,14 +1,16 @@
 # n8n self-hosted para o agente de agenda.
-# Canal stable em 23/10/2026: 2.44.6 (os typeVersions deste exemplo também existem no beta 2.45.3).
+# 2.50.23: última da linha 2.x em 31/12/2026, com as correções de segurança que faltam na 2.44.6.
+# A 3.x muda vários padrões e não foi testada aqui.
 # Uso pessoal/interno é gratuito sob a Sustainable Use License da n8n.
 # https://docs.n8n.io/sustainable-use-license/
 
 services:
   n8n:
-    image: n8nio/n8n:2.44.6
+    image: n8nio/n8n:2.50.23
     restart: unless-stopped
+    mem_limit: ${N8N_MEM_LIMIT:-2g}
     ports:
-      # Só na máquina local. O MCP deste exemplo não tem autenticação.
+      # Só na máquina local. Não troque por 5678:5678: isso abre para a rede inteira.
       - "127.0.0.1:5678:5678"
     environment:
       GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-America/Sao_Paulo}
@@ -19,7 +21,9 @@ services:
       N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL:-http://localhost:5678/}
       N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
       WEBHOOK_URL: ${WEBHOOK_URL:-http://localhost:5678/}
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-troque-esta-chave-antes-de-criar-credenciais}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?crie o .env e preencha com a saida de openssl rand -hex 32}
+      # Trava geral: mesmo que alguém ligue o chat público num workflow, ele responde 404.
+      N8N_DISABLE_PUBLIC_CHAT_TRIGGER: "true"
       # Cookie seguro exige HTTPS. Neste exemplo local o acesso é HTTP.
       N8N_SECURE_COOKIE: "false"
       N8N_DIAGNOSTICS_ENABLED: "false"
@@ -35,8 +39,10 @@ services:
   # Suba com: docker compose --profile ollama up -d
   ollama:
     profiles: ["ollama"]
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.26
     restart: unless-stopped
+    # Baixe para 4g com llama3.2 em máquina modesta; modelos maiores pedem mais.
+    mem_limit: ${OLLAMA_MEM_LIMIT:-8g}
     ports:
       - "127.0.0.1:11434:11434"
     volumes:

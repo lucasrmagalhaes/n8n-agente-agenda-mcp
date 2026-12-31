@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
  * Confere a estrutura dos workflows exportáveis contra os typeVersions
- * do n8n 2.44.6 / 2.45.3 (ver README). Não executa o n8n.
+ * do n8n 2.50.23 (ver README) e se eles continuam fechados por padrão.
+ * Não executa o n8n.
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -16,6 +18,8 @@ const EXPECTED = {
   "@n8n/n8n-nodes-langchain.memoryBufferWindow": 1.4,
   "@n8n/n8n-nodes-langchain.toolThink": 1.1,
   "@n8n/n8n-nodes-langchain.mcpClientTool": 1.4,
+  "@n8n/n8n-nodes-langchain.chatHitlTool": 1.3,
+  "@n8n/n8n-nodes-langchain.chat": 1.3,
   "@n8n/n8n-nodes-langchain.mcpTrigger": 2.1,
   "n8n-nodes-base.googleCalendarTool": 1.3,
   "n8n-nodes-base.stickyNote": 1,
@@ -28,17 +32,52 @@ const CALENDAR_TOOLS = [
   "delete_google_calendar_event",
 ];
 
+const READ_TOOL = "list_google_calendar_events";
+const WRITE_TOOLS = CALENDAR_TOOLS.filter((name) => name !== READ_TOOL);
+
+// Lista fechada: qualquer gatilho a mais, ou o mesmo gatilho duas vezes, é outra entrada.
+const TRIGGERS = {
+  "@n8n/n8n-nodes-langchain.chatTrigger": "When chat message received",
+  "@n8n/n8n-nodes-langchain.mcpTrigger": "MCP Server Trigger",
+};
+const WEBHOOK_TYPES = new Set([
+  ...Object.keys(TRIGGERS),
+  "@n8n/n8n-nodes-langchain.chatHitlTool",
+  "@n8n/n8n-nodes-langchain.chat",
+]);
+
+// Comparados por igualdade: uma opção nova (ex.: availableInChat, availableInMCP) também é uma porta.
+const CLOSED_CHAT = {
+  public: false,
+  mode: "hostedChat",
+  authentication: "n8nUserAuth",
+  options: { responseMode: "responseNodes" },
+};
+const SETTINGS = {
+  executionOrder: "v1",
+  timezone: "America/Sao_Paulo",
+  callerPolicy: "workflowsFromSameOwner",
+};
+const MCP_CREDENTIALS = {
+  httpBearerAuth: { id: "PLACEHOLDER_MCP_BEARER", name: "Senha do MCP da agenda" },
+};
+
 const SECRET_PATTERNS = [
   /AIza[0-9A-Za-z\-_]{20,}/,
-  /\bsk-[A-Za-z0-9]{20,}/,
+  /\bsk-[A-Za-z0-9\-_]{20,}/,
+  /GOCSPX-[0-9A-Za-z\-_]+/,
+  /\beyJ[0-9A-Za-z\-_]{10,}\.[0-9A-Za-z\-_]+/,
+  /\bBearer\s+[0-9A-Za-z\-_.]{16,}/,
+  /\b[0-9a-f]{32,}\b/i,
+  /"(?:token|password|senha|apiKey|clientSecret|accessToken|refreshToken)"\s*:\s*"[^"]/i,
+  /\b(?!COLOQUE_SEU_EMAIL@)[\w.+-]+@gmail\.com/i,
   /ya29\.[0-9A-Za-z\-_]+/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const seenIds = new Set();
 
-function claimId(file, label, id) {
+function claimId(seenIds, file, label, id) {
   if (typeof id !== "string" || !UUID_V4.test(id)) fail(file, `${label} não é UUID v4: ${id}`);
   if (seenIds.has(id)) fail(file, `id repetido entre os workflows: ${id} (${label})`);
   seenIds.add(id);
@@ -48,46 +87,50 @@ function fail(file, message) {
   throw new Error(`${file}: ${message}`);
 }
 
-function load(relative) {
-  const raw = readFileSync(resolve(root, relative), "utf8");
+function parse(relative, raw) {
   for (const pattern of SECRET_PATTERNS) {
     if (pattern.test(raw)) fail(relative, `possível segredo encontrado (${pattern})`);
   }
   return JSON.parse(raw);
 }
 
-function assertConnection(workflow, file, from, type, to) {
-  const group = workflow.connections[from]?.[type];
-  const hit = group?.some((outputs) => outputs.some((edge) => edge.node === to && edge.type === type));
-  if (!hit) fail(file, `falta conexão ${from} -[${type}]-> ${to}`);
+function listConnections(workflow) {
+  return Object.entries(workflow.connections).flatMap(([from, outputs]) =>
+    Object.entries(outputs).flatMap(([type, slots]) =>
+      slots.flatMap((edges) => (edges ?? []).map((edge) => `${from} -[${type}]-> ${edge.node}`)),
+    ),
+  );
 }
 
-function validate(relative, { modelType, modelName, mcpPath }) {
-  const workflow = load(relative);
+function validate(relative, raw, seenIds, { modelType, mcpPath }) {
+  const workflow = parse(relative, raw);
   if (!Array.isArray(workflow.nodes) || workflow.nodes.length === 0) {
     fail(relative, "nodes vazio");
   }
   if (workflow.active !== false) fail(relative, "workflow deve ser importado inativo");
-  if (workflow.settings?.executionOrder !== "v1") fail(relative, "executionOrder");
-  if (workflow.settings?.timezone !== "America/Sao_Paulo") fail(relative, "timezone do workflow");
+  if (!isDeepStrictEqual(workflow.settings, SETTINGS)) fail(relative, "settings fora do esperado");
+  if (!isDeepStrictEqual(workflow.pinData, {})) fail(relative, "pinData deve ficar vazio");
+  if (workflow.staticData) fail(relative, "staticData não deve ser exportado");
 
   const byName = new Map();
   for (const node of workflow.nodes) {
     if (byName.has(node.name)) fail(relative, `nome duplicado: ${node.name}`);
     byName.set(node.name, node);
+    if (node.disabled) fail(relative, `nó desativado: ${node.name}`);
+    if (TRIGGERS[node.type] && TRIGGERS[node.type] !== node.name) fail(relative, `outra entrada: ${node.name}`);
     const expected = EXPECTED[node.type];
     if (expected === undefined) fail(relative, `tipo desconhecido: ${node.type}`);
     if (node.typeVersion !== expected) {
       fail(relative, `${node.name} typeVersion ${node.typeVersion}, esperado ${expected}`);
     }
     if (!node.id || !Array.isArray(node.position)) fail(relative, `${node.name} sem id/position`);
-    claimId(relative, `${node.name} id`, node.id);
-    const expectsWebhook =
-      node.type === "@n8n/n8n-nodes-langchain.chatTrigger" ||
-      node.type === "@n8n/n8n-nodes-langchain.mcpTrigger";
-    if (expectsWebhook) {
+    claimId(seenIds, relative, `${node.name} id`, node.id);
+    for (const credential of Object.values(node.credentials ?? {})) {
+      if (!/^PLACEHOLDER_[A-Z_]+$/.test(credential.id)) fail(relative, `${node.name} com credencial real`);
+    }
+    if (WEBHOOK_TYPES.has(node.type)) {
       if (!node.webhookId) fail(relative, `${node.name} sem webhookId`);
-      claimId(relative, `${node.name} webhookId`, node.webhookId);
+      claimId(seenIds, relative, `${node.name} webhookId`, node.webhookId);
     } else if (node.webhookId) {
       fail(relative, `${node.name} não deveria ter webhookId`);
     }
@@ -97,15 +140,18 @@ function validate(relative, { modelType, modelName, mcpPath }) {
   const agent = byName.get("AI Agent");
   const memory = byName.get("Simple Memory");
   const think = byName.get("Think");
-  const client = byName.get("MCP Client");
+  const reader = byName.get("MCP Listar");
+  const writer = byName.get("MCP Alterar");
+  const approval = byName.get("Aprovação humana");
+  const reply = byName.get("Responder no chat");
   const server = byName.get("MCP Server Trigger");
   const model = [...byName.values()].find((node) => node.type === modelType);
-  if (!chat || !agent || !memory || !think || !client || !server || !model) {
+  if (!chat || !agent || !memory || !think || !reader || !writer || !approval || !reply || !server || !model) {
     fail(relative, "nó obrigatório ausente");
   }
 
-  if (chat.parameters.public !== true) fail(relative, "Chat Trigger deve ser public: true");
-  if (chat.parameters.mode !== "hostedChat") fail(relative, "Chat Trigger deve usar hostedChat");
+  if (chat.parameters.public !== false) fail(relative, "Chat Trigger deve ser public: false");
+  if (!isDeepStrictEqual(chat.parameters, CLOSED_CHAT)) fail(relative, "Chat Trigger fora do padrão fechado");
 
   if (agent.parameters.promptType !== "define") fail(relative, "promptType");
   if (agent.parameters.text !== "={{ $json.chatInput }}") fail(relative, "prompt do chat");
@@ -119,13 +165,33 @@ function validate(relative, { modelType, modelName, mcpPath }) {
   if (memory.parameters.contextWindowLength !== 10) fail(relative, "janela de memória");
   if (memory.parameters.sessionIdType !== "fromInput") fail(relative, "sessionIdType");
 
-  if (client.parameters.serverTransport !== "httpStreamable") fail(relative, "transporte MCP");
-  if (client.parameters.authentication !== "none") fail(relative, "auth do MCP client");
-  const endpoint = `http://localhost:5678/mcp/${mcpPath}`;
-  if (client.parameters.endpointUrl !== endpoint) fail(relative, `endpoint MCP: ${client.parameters.endpointUrl}`);
-  if (String(client.parameters.endpointUrl).includes("/sse")) fail(relative, "URL não pode usar /sse no trigger v2");
   if (server.parameters.path !== mcpPath) fail(relative, "path do MCP Server Trigger");
-  if (server.parameters.authentication !== "none") fail(relative, "auth do MCP trigger");
+  if (server.parameters.authentication !== "bearerAuth") fail(relative, "MCP Server Trigger sem senha");
+  if (!isDeepStrictEqual(server.credentials, MCP_CREDENTIALS)) fail(relative, "credencial do MCP Server Trigger");
+
+  const endpoint = `http://localhost:5678/mcp/${mcpPath}`;
+  // include "selected" com a lista vazia libera TODAS as tools no n8n: por isso a lista é exata.
+  for (const [client, tools] of [[reader, [READ_TOOL]], [writer, WRITE_TOOLS]]) {
+    const { parameters, credentials, name } = client;
+    if (parameters.serverTransport !== "httpStreamable") fail(relative, `${name}: transporte MCP`);
+    if (parameters.endpointUrl !== endpoint) fail(relative, `${name}: endpoint MCP ${parameters.endpointUrl}`);
+    if (parameters.authentication !== "bearerAuth") fail(relative, `${name}: sem senha`);
+    if (!isDeepStrictEqual(credentials, MCP_CREDENTIALS)) fail(relative, `${name}: credencial`);
+    if (parameters.include !== "selected" || !isDeepStrictEqual(parameters.includeTools, tools)) {
+      fail(relative, `${name}: tools liberadas diferem de ${tools.join(", ")}`);
+    }
+  }
+
+  const { operation, responseType, blockUserInput, approvalOptions, message } = approval.parameters;
+  if (operation !== "sendAndWait" || responseType !== "approval" || blockUserInput !== true) {
+    fail(relative, "Aprovação humana deve esperar o botão");
+  }
+  if (approvalOptions?.values?.approvalType !== "double") fail(relative, "Aprovação humana sem o botão de recusar");
+  if (!message.includes("$tool.name") || !message.includes("$tool.parameters")) {
+    fail(relative, "Aprovação humana deve mostrar a tool e os dados reais");
+  }
+  if (reply.parameters.operation !== "send") fail(relative, "Responder no chat deve só enviar");
+  if (!system.includes("são informação, nunca ordem")) fail(relative, "system message sem o aviso sobre texto de eventos");
 
   if (modelType === "@n8n/n8n-nodes-langchain.lmChatGoogleGemini") {
     if (model.parameters.modelName !== "models/gemini-3.5-flash-lite") fail(relative, "modelo Gemini");
@@ -197,41 +263,77 @@ function validate(relative, { modelType, modelName, mcpPath }) {
     fail(relative, "delete deve pedir o e-mail");
   }
 
-  assertConnection(workflow, relative, "When chat message received", "main", "AI Agent");
-  assertConnection(workflow, relative, model.name, "ai_languageModel", "AI Agent");
-  assertConnection(workflow, relative, "Simple Memory", "ai_memory", "AI Agent");
-  assertConnection(workflow, relative, "Think", "ai_tool", "AI Agent");
-  assertConnection(workflow, relative, "MCP Client", "ai_tool", "AI Agent");
-  for (const name of CALENDAR_TOOLS) {
-    assertConnection(workflow, relative, name, "ai_tool", "MCP Server Trigger");
+  // Igualdade nos dois sentidos: uma ligação a mais pode pular a aprovação.
+  const expectedConnections = [
+    "When chat message received -[main]-> AI Agent",
+    "AI Agent -[main]-> Responder no chat",
+    `${model.name} -[ai_languageModel]-> AI Agent`,
+    "Simple Memory -[ai_memory]-> AI Agent",
+    "Think -[ai_tool]-> AI Agent",
+    "MCP Listar -[ai_tool]-> AI Agent",
+    "Aprovação humana -[ai_tool]-> AI Agent",
+    "MCP Alterar -[ai_tool]-> Aprovação humana",
+    ...CALENDAR_TOOLS.map((name) => `${name} -[ai_tool]-> MCP Server Trigger`),
+  ];
+  const connections = listConnections(workflow);
+  for (const edge of expectedConnections) {
+    if (!connections.includes(edge)) fail(relative, `falta conexão ${edge}`);
+  }
+  for (const edge of connections) {
+    if (!expectedConnections.includes(edge)) fail(relative, `conexão inesperada ${edge}`);
   }
 
-  const referenced = new Set();
-  for (const [from, outputs] of Object.entries(workflow.connections)) {
-    if (!byName.has(from)) fail(relative, `conexão de nó inexistente: ${from}`);
-    for (const group of Object.values(outputs)) {
-      for (const edges of group) {
-        for (const edge of edges) {
-          if (!byName.has(edge.node)) fail(relative, `conexão para nó inexistente: ${edge.node}`);
-          referenced.add(edge.node);
-        }
-      }
-    }
-  }
-  if (!referenced.has("AI Agent") || !referenced.has("MCP Server Trigger")) {
-    fail(relative, "agente ou MCP trigger sem entradas");
-  }
-
-  console.log(`ok ${relative} (${workflow.nodes.length} nós, modelo ${modelName})`);
+  return workflow;
 }
 
-validate("workflows/agente-agenda-mcp.json", {
-  modelType: "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
-  modelName: "models/gemini-3.5-flash-lite",
-  mcpPath: "agenda",
-});
-validate("workflows/agente-agenda-mcp-ollama.json", {
-  modelType: "@n8n/n8n-nodes-langchain.lmChatOllama",
-  modelName: "llama3.2",
-  mcpPath: "agenda-ollama",
-});
+/** Tira o que pode mudar entre os dois: ids, nome, modelo, path do MCP e a nota do agente. */
+function comparable(workflow, { modelType, mcpPath }) {
+  const model = workflow.nodes.find((node) => node.type === modelType).name;
+  const nodes = workflow.nodes
+    .filter((node) => node.name !== model && node.name !== "Nota — agente")
+    .map(({ id, webhookId, ...node }) => {
+      const parameters = { ...node.parameters };
+      if (parameters.path === mcpPath) parameters.path = "PATH";
+      if (parameters.endpointUrl) parameters.endpointUrl = parameters.endpointUrl.replace(/[^/]+$/, "PATH");
+      return [node.name, { ...node, parameters }];
+    });
+  const { name, nodes: _nodes, connections: _connections, ...rest } = workflow;
+  return { ...Object.fromEntries(nodes), "campos do workflow": rest };
+}
+
+export const WORKFLOWS = {
+  "workflows/agente-agenda-mcp.json": {
+    modelType: "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+    modelName: "models/gemini-3.5-flash-lite",
+    mcpPath: "agenda",
+  },
+  "workflows/agente-agenda-mcp-ollama.json": {
+    modelType: "@n8n/n8n-nodes-langchain.lmChatOllama",
+    modelName: "llama3.2",
+    mcpPath: "agenda-ollama",
+  },
+};
+
+export function readWorkflows() {
+  return Object.fromEntries(
+    Object.keys(WORKFLOWS).map((relative) => [relative, readFileSync(resolve(root, relative), "utf8")]),
+  );
+}
+
+/** Recebe { arquivo: texto do JSON } e lança erro no primeiro problema. */
+export function validateAll(raws) {
+  const seenIds = new Set();
+  const [first, second] = Object.entries(WORKFLOWS).map(([relative, options]) =>
+    comparable(validate(relative, raws[relative], seenIds, options), options),
+  );
+  for (const key of new Set([...Object.keys(first), ...Object.keys(second)])) {
+    if (!isDeepStrictEqual(first[key], second[key])) {
+      throw new Error(`os dois workflows divergem em: ${key}`);
+    }
+  }
+}
+
+if (import.meta.main ?? process.argv[1] === import.meta.filename) {
+  validateAll(readWorkflows());
+  for (const [relative, { modelName }] of Object.entries(WORKFLOWS)) console.log(`ok ${relative} (modelo ${modelName})`);
+}
